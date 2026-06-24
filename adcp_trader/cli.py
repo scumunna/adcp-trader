@@ -108,7 +108,7 @@ def buy(
     except GuardrailError as exc:
         console.print(f"[bold red]Buy refused:[/] {exc}")
         raise typer.Exit(code=1)
-    media_buy_id = asyncio.run(client.create_buy(media_plan, brief.brand_domain))
+    media_buy_id = asyncio.run(client.create_buy(media_plan, brief))
     engine.audit("buy_executed", media_plan, {"media_buy_id": media_buy_id, "approved_by_human": True})
     console.print(f"[bold green]Buy created:[/] {media_buy_id} (logged to audit_log.jsonl)")
 

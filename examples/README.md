@@ -24,6 +24,9 @@ To stand up an agent to buy from, the open reference sell-side implementation is
 
 ## Note on the SDK surface
 
-`adcp_trader/client.py` is a thin adapter over the official `adcp` package. AdCP is an
-emerging standard, so confirm the exact response attribute paths (marked with TODO) against
-the SDK version you install, and adjust the mapping in `client.py` only.
+`adcp_trader/client.py` is wired to the official `adcp` package (v6.x): discovery reads
+`response.products`, a buy builds a `PackageRequest` (product_id + budget + pricing_option_id)
+into `create_media_buy`, and delivery uses `media_buy_ids`. One honest caveat: AdCP products do
+not carry supply signals (reach, hops, deal type), so on live inventory those default and the
+supply and frequency rules go neutral until you enrich them from a supply-path source. That
+enrichment is exactly what the companion spo-auditor produces.

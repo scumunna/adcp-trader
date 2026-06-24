@@ -8,7 +8,7 @@ license = { text = "MIT" }
 authors = [{ name = "Stephen Umunna" }]
 keywords = ["adcp", "ad-context-protocol", "programmatic", "adtech", "mcp", "agentic", "media-buying"]
 dependencies = [
-    "adcp>=0.1",        # official Ad Context Protocol Python client
+    "adcp>=6.0",        # official Ad Context Protocol Python client (v6.x)
     "pydantic>=2.0",
     "typer>=0.12",
     "rich>=13.0",

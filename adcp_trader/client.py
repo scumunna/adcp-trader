@@ -1,16 +1,22 @@
-"""Thin adapter over the official `adcp` Python SDK.
+"""Thin adapter over the official `adcp` Python SDK (v6.x).
 
-Keep this layer deliberately small. AdCP is still moving, so when the SDK shape
-changes you should only have to touch this file. Everything downstream speaks the
-normalized models in models.py.
+Wired to the real SDK surface:
+  discovery -> get_products(GetProductsRequest)         -> response.products
+  buy       -> create_media_buy(CreateMediaBuyRequest)  -> response.media_buy_id
+  delivery  -> get_media_buy_delivery(GetMediaBuyDeliveryRequest)
 
-A `--mock` path returns sample inventory so the whole flow is demoable with no live
-agent. Swap in a real AdCP sales agent by setting ADCP_AGENT_URI in .env.
+A real AdCP Product is rich (pricing_options, channels, forecast). We map the few fields the
+trader brain needs and default the supply signals (reach, hops, deal type) that AdCP does not
+carry natively; those are meant to be enriched from a supply-path source before the supply rule
+is trusted on live inventory (see the companion spo-auditor project). A `--mock` path returns
+sample inventory so the flow is demoable with no live agent.
 """
 
 from __future__ import annotations
 
 import os
+import uuid
+from datetime import datetime, timezone
 
 from .models import Brief, MediaPlan, Product
 
@@ -28,10 +34,10 @@ _MOCK_PRODUCTS = [
 ]
 
 
-def _to_product(payload: dict) -> Product:
-    """Map one SDK/mock product payload into our normalized Product."""
+def _from_mock(payload: dict) -> Product:
+    """Map a flat mock payload into our normalized Product."""
     return Product(
-        id=str(payload.get("id") or payload.get("product_id") or payload.get("name", "unknown")),
+        id=str(payload.get("id") or payload.get("name", "unknown")),
         name=str(payload.get("name", "unnamed")),
         channel=str(payload.get("channel", "")),
         cpm=payload.get("cpm"),
@@ -44,6 +50,45 @@ def _to_product(payload: dict) -> Product:
     )
 
 
+def _from_sdk(p) -> Product:
+    """Map a real adcp Product into our normalized Product (best-effort).
+
+    CPM and the pricing_option_id come from the first pricing option. The supply signals the
+    trader brain uses (reach, hops, deal type) are not native AdCP fields and default here;
+    enrich them from a supply-path source before trusting the supply rule on live inventory.
+    """
+    raw = p.model_dump() if hasattr(p, "model_dump") else dict(p)
+    channels = raw.get("channels") or []
+    options = raw.get("pricing_options") or []
+    cpm = None
+    if options:
+        opt = options[0]
+        for key in ("fixed_cpm", "cpm", "rate", "price"):
+            val = opt.get(key) if isinstance(opt, dict) else getattr(opt, key, None)
+            if isinstance(val, (int, float)):
+                cpm = float(val)
+                break
+    return Product(
+        id=str(raw.get("product_id") or raw.get("name", "unknown")),
+        name=str(raw.get("name", "unnamed")),
+        channel=str(channels[0]) if channels else "",
+        cpm=cpm,
+        supply_quality=1.0,  # AdCP has no native supply-quality; enrich externally
+        raw=raw,
+    )
+
+
+def _pricing_option_id(product: Product) -> str | None:
+    """The pricing_option_id the agent advertised for this product (required to buy)."""
+    if not isinstance(product.raw, dict):
+        return None
+    options = product.raw.get("pricing_options")
+    if options and isinstance(options[0], dict):
+        opt = options[0]
+        return opt.get("pricing_option_id") or opt.get("id") or opt.get("option_id")
+    return product.raw.get("pricing_option_id")
+
+
 class AdcpTraderClient:
     """Buyer-side wrapper. Discovers products, creates buys, reads delivery."""
 
@@ -52,6 +97,7 @@ class AdcpTraderClient:
         self.agent_id = os.getenv("ADCP_AGENT_ID", "sales_agent_1")
         self.agent_uri = os.getenv("ADCP_AGENT_URI", "")
         self.auth_token = os.getenv("ADCP_AUTH_TOKEN") or None
+        self.account_id = os.getenv("ADCP_ACCOUNT_ID", "")
         if not mock and not self.agent_uri:
             raise ValueError(
                 "No ADCP_AGENT_URI set. Run with --mock, or copy .env.example to .env "
@@ -59,82 +105,80 @@ class AdcpTraderClient:
             )
 
     def _config(self):
-        # Imported lazily so --mock works without the SDK installed.
         from adcp import AgentConfig
 
         return AgentConfig(
-            id=self.agent_id,
-            agent_uri=self.agent_uri,
-            protocol="mcp",
-            auth_token=self.auth_token,
+            id=self.agent_id, agent_uri=self.agent_uri, protocol="mcp", auth_token=self.auth_token
         )
 
     async def discover(self, brief: Brief) -> list[Product]:
         """get_products: natural-language inventory discovery."""
         query = brief.audience or brief.objective
         if self.mock:
-            return [_to_product(p) for p in _MOCK_PRODUCTS]
+            return [_from_mock(p) for p in _MOCK_PRODUCTS]
 
         from adcp import ADCPClient, GetProductsRequest
 
         try:
             async with ADCPClient(self._config()) as client:
-                result = await client.get_products(
-                    GetProductsRequest(brief=query, buying_mode="brief")
-                )
+                resp = await client.get_products(GetProductsRequest(brief=query, buying_mode="brief"))
         except Exception as exc:  # noqa: BLE001 - surface a clean error to the CLI
             raise RuntimeError(f"get_products failed against {self.agent_uri}: {exc}") from exc
-        if not getattr(result, "success", False):
-            raise RuntimeError(f"get_products returned no success: {result}")
-        # TODO: confirm the exact attribute path for products against the installed SDK.
-        return [_to_product(_as_dict(p)) for p in result.data.products]
+        if getattr(resp, "errors", None):
+            raise RuntimeError(f"get_products returned errors: {resp.errors}")
+        return [_from_sdk(p) for p in (getattr(resp, "products", None) or [])]
 
-    async def create_buy(self, plan: MediaPlan, brand_domain: str) -> str:
+    async def create_buy(self, plan: MediaPlan, brief: Brief) -> str:
         """create_media_buy: reserve the planned packages. Caller must have gated this."""
         if self.mock:
             return f"mock_buy_{plan.brief_name.lower().replace(' ', '_')}"
 
-        from adcp import ADCPClient, BrandReference, CreateMediaBuyRequest
+        if not self.account_id:
+            raise RuntimeError(
+                "No ADCP_ACCOUNT_ID set. A media buy needs your account (billing identity) with "
+                "the sales agent. Set it in .env."
+            )
 
-        packages = [{"package_id": r.product.id, "quantity": _impressions(r)} for r in plan.recommendations]
+        from adcp import ADCPClient, AccountReference, BrandReference, CreateMediaBuyRequest
+        from adcp.types.generated_poc.core.start_timing import StartTiming
+        from adcp.types.generated_poc.media_buy.package_request import PackageRequest
+
+        packages = []
+        for r in plan.recommendations:
+            option_id = _pricing_option_id(r.product)
+            if not option_id:
+                raise RuntimeError(
+                    f"Product {r.product.id} has no pricing_option_id; it must come from the live "
+                    "get_products response. Discover against a real agent before buying."
+                )
+            packages.append(
+                PackageRequest(product_id=r.product.id, budget=float(r.allocated_budget), pricing_option_id=option_id)
+            )
+
+        start = datetime(brief.flight_start.year, brief.flight_start.month, brief.flight_start.day, tzinfo=timezone.utc)
+        end = datetime(brief.flight_end.year, brief.flight_end.month, brief.flight_end.day, tzinfo=timezone.utc)
+        request = CreateMediaBuyRequest(
+            idempotency_key=str(uuid.uuid4()),
+            account=AccountReference(account_id=self.account_id),
+            brand=BrandReference(domain=brief.brand_domain),
+            packages=packages,
+            start_time=StartTiming(start),
+            end_time=end,
+        )
         try:
             async with ADCPClient(self._config()) as client:
-                result = await client.create_media_buy(
-                    CreateMediaBuyRequest(brand=BrandReference(domain=brand_domain), packages=packages)
-                )
+                resp = await client.create_media_buy(request)
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"create_media_buy failed: {exc}") from exc
-        if not getattr(result, "success", False):
-            raise RuntimeError(f"create_media_buy returned no success: {result}")
-        return str(result.data.media_buy_id)
+        return str(getattr(resp, "media_buy_id", None) or getattr(resp, "task_id", "unknown"))
 
     async def delivery(self, media_buy_id: str) -> dict:
         """get_media_buy_delivery: real-time performance for a live buy."""
         if self.mock:
             return {"media_buy_id": media_buy_id, "spend": 0.0, "impressions": 0, "status": "mock"}
 
-        from adcp import ADCPClient
+        from adcp import ADCPClient, GetMediaBuyDeliveryRequest
 
         async with ADCPClient(self._config()) as client:
-            # TODO: confirm the SDK method name/signature for delivery in your version.
-            result = await client.get_media_buy_delivery(media_buy_id)
-        return _as_dict(getattr(result, "data", result))
-
-
-def _impressions(rec) -> int:
-    """Convert an allocated budget at a CPM into a purchasable impression quantity."""
-    cpm = rec.product.cpm or 0
-    return int(rec.allocated_budget / cpm * 1000) if cpm else 0
-
-
-def _as_dict(obj) -> dict:
-    """Best-effort coerce an SDK object into a plain dict."""
-    if isinstance(obj, dict):
-        return obj
-    for attr in ("model_dump", "dict", "__dict__"):
-        val = getattr(obj, attr, None)
-        if callable(val):
-            return val()
-        if isinstance(val, dict):
-            return val
-    return {"value": str(obj)}
+            resp = await client.get_media_buy_delivery(GetMediaBuyDeliveryRequest(media_buy_ids=[media_buy_id]))
+        return resp.model_dump() if hasattr(resp, "model_dump") else {"value": str(resp)}
