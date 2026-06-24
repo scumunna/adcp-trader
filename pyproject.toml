@@ -1,0 +1,29 @@
+[project]
+name = "adcp-trader"
+version = "0.1.0"
+description = "A buyer-side trading agent for the Ad Context Protocol, with a trader's judgment and hard guardrails."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Stephen Umunna" }]
+keywords = ["adcp", "ad-context-protocol", "programmatic", "adtech", "mcp", "agentic", "media-buying"]
+dependencies = [
+    "adcp>=0.1",        # official Ad Context Protocol Python client
+    "pydantic>=2.0",
+    "typer>=0.12",
+    "rich>=13.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.5"]
+
+[project.scripts]
+adcp-trader = "adcp_trader.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["adcp_trader"]

@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# Secrets and local config (never commit agent tokens)
+.env
+
+# Local audit log (runtime artifact)
+audit_log.jsonl
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

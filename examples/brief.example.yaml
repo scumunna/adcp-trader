@@ -1,0 +1,26 @@
+# A sample buying brief. Feed it to: adcp-trader plan examples/brief.example.yaml --mock
+name: Q3 CTV Sports Signups
+objective: Drive new-customer signups from sports audiences
+kpi: CPA
+kpi_target: 45.0
+total_budget: 50000
+flight_start: 2026-07-01
+flight_end: 2026-07-31
+audience: adults 25-54 who watch live sports, connected TV and online video
+channels:
+  - ctv
+  - video
+  - audio
+frequency_cap: 8          # target average frequency ceiling, used by the reach rule
+brand_domain: example-brand.com
+
+guardrails:
+  max_total_budget: 50000
+  max_daily_budget: 2500
+  allowed_channels:
+    - ctv
+    - video
+    - audio
+  blocked_domains: []
+  min_supply_quality: 0.5     # filters out the run-of-network / MFA-style line
+  require_approval: true
